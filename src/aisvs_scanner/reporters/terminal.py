@@ -118,3 +118,5 @@ def render_terminal(result: ScanResult, out: TextIO = sys.stdout, verbose: bool 
 
     if result.suppressed > 0:
         w(f"{DIM}Note: {result.suppressed} finding(s) were suppressed via inline directives.{RESET}\n\n")
+    if counts["GAP"] > 0:
+        w(f"{DIM}Tip: Inspect what static evidence earns a PASS with `aisvs-scan list-rules --kind evidence --verbose`, or map custom controls via `-r custom_rules.yaml`.{RESET}\n\n")

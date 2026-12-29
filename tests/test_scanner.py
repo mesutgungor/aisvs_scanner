@@ -65,7 +65,7 @@ class TestRulesAndRegistry(unittest.TestCase):
             rt_rules = [rule_from_dict(d) for d in parse_yaml_PurePython(dumped)["rules"]]
             self.assertEqual(rt_rules, file_rules)
             total += len(file_rules)
-        self.assertEqual(total, 175)
+        self.assertEqual(total, 176)
 
     def test_custom_yaml_rule_override_and_execution(self):
         custom_yaml = """
@@ -141,6 +141,62 @@ def agent_step():
         fpath.unlink()
 
         self.assertTrue(any(f.rule_id == "AIS-LOOP-001" for f in findings))
+
+    def test_taint_interprocedural_helper_and_sink_wrapper(self):
+        code = """
+import os
+from openai import OpenAI
+client = OpenAI()
+
+def call_model(prompt):
+    r = client.chat.completions.create(model="gpt-4", messages=[{"role": "user", "content": prompt}])
+    return r.choices[0].message.content
+
+def tool_shell(prompt):
+    out = call_model(prompt)
+    os.system(out)
+
+def run_cmd(cmd):
+    os.system(cmd)
+
+def indirect_sink(prompt):
+    r = client.chat.completions.create(model="gpt-4-0613", max_tokens=50, messages=[{"role": "user", "content": prompt}])
+    run_cmd(r.choices[0].message.content)
+
+def safe_call(prompt):
+    r = client.chat.completions.create(model="gpt-4-0613", max_tokens=50, messages=[{"role": "user", "content": prompt}])
+    return int(r.choices[0].message.content)
+
+def safe_caller(prompt):
+    n = safe_call(prompt)
+    os.system(str(n))
+
+class Bot:
+    def ask(self, prompt):
+        r = client.chat.completions.create(model="gpt-4-0613", max_tokens=50, messages=[{"role": "user", "content": prompt}])
+        return r.choices[0].message.content
+
+    def act(self, prompt):
+        os.system(self.ask(prompt))
+"""
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as f:
+            f.write(code)
+            f.flush()
+            fpath = Path(f.name)
+
+        ctx = FileCtx(fpath, fpath.name, ".py", "python", len(code))
+        findings = taint.analyze(ctx)
+        fpath.unlink()
+
+        exec_lines = {f.location.line for f in findings if f.rule_id == "AIS-TAINT-LLM-EXEC"}
+        # tool_shell -> os.system(out) on line 12
+        self.assertIn(12, exec_lines)
+        # indirect_sink -> run_cmd(...) on line 19
+        self.assertIn(19, exec_lines)
+        # Bot.act -> os.system(self.ask(prompt)) on line 35
+        self.assertIn(35, exec_lines)
+        # safe_caller -> os.system(str(n)) on line 27 must NOT fire (sanitized via int())
+        self.assertNotIn(27, exec_lines)
 
 
 class TestMCPConfigAnalyzer(unittest.TestCase):
@@ -229,6 +285,106 @@ client.chat.completions.create(
             req_statuses = {r.requirement.id: r.status for r in res.results}
             self.assertIn("2.1.6", req_statuses)
             self.assertEqual(req_statuses["2.1.6"], Status.FAIL)
+
+    def test_cited_requirement_never_na_and_model_pin_output_limit_pass(self):
+        # Regression test for GitHub issue #2 (items 1 & 3)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            td = Path(tmpdir)
+            (td / "direct.py").write_text("""
+import os
+from openai import OpenAI
+client = OpenAI()
+
+def direct(prompt):
+    r = client.chat.completions.create(model="gpt-4-0613", max_tokens=100, messages=[{"role": "user", "content": prompt}])
+    os.system(r.choices[0].message.content)
+""", encoding="utf-8")
+
+            res = Scanner(ScanConfig(target=td, level=3)).scan()
+            req_statuses = {r.requirement.id: r.status for r in res.results}
+
+            # Every requirement cited by any finding MUST be FAIL, never N/A
+            for f in res.findings:
+                for rid in f.requirements:
+                    self.assertEqual(
+                        req_statuses[rid],
+                        Status.FAIL,
+                        f"Finding {f.rule_id} cited {rid} but status was {req_statuses[rid]}",
+                    )
+
+            # 9.3.1 must be FAIL (not N/A), while C8 (Vector DB) remains N/A
+            self.assertEqual(req_statuses["9.3.1"], Status.FAIL)
+            self.assertEqual(req_statuses["8.1.1"], Status.NA)
+            # Dated 4-digit model pin & max_tokens earn PASS
+            self.assertEqual(req_statuses["3.2.3"], Status.PASS)
+            self.assertEqual(req_statuses["7.1.2"], Status.PASS)
+
+    def test_custom_reversibility_and_approval_earn_pass(self):
+        # Regression test for GitHub issue #2 (item 3): custom human approval + reversibility
+        gate_code = """
+REVERSIBILITY = {"send_email": "irreversible", "read_doc": "read-only"}
+
+def classify(action):
+    return REVERSIBILITY.get(action, "irreversible")
+
+def require_human_approval(action):
+    if classify(action) == "irreversible":
+        raise PermissionError("human approval required")
+    return True
+"""
+        # 1. Standalone module (no AI SDK imports)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            td = Path(tmpdir)
+            (td / "gate.py").write_text(gate_code, encoding="utf-8")
+            res = Scanner(ScanConfig(target=td, level=3)).scan()
+            req_statuses = {r.requirement.id: r.status for r in res.results}
+            self.assertEqual(req_statuses["9.2.1"], Status.PASS)
+            self.assertEqual(req_statuses["9.2.3"], Status.PASS)
+
+        # 2. Combined with an LLM-to-shell sink
+        with tempfile.TemporaryDirectory() as tmpdir:
+            td = Path(tmpdir)
+            (td / "gated_agent.py").write_text(
+                "import os\nfrom openai import OpenAI\nclient = OpenAI()\n"
+                + gate_code
+                + """
+def call_model(prompt):
+    r = client.chat.completions.create(model="gpt-4-0613", max_tokens=100, messages=[{"role": "user", "content": prompt}])
+    return r.choices[0].message.content
+
+def run(prompt):
+    require_human_approval("send_email")
+    os.system(call_model(prompt))
+""",
+                encoding="utf-8",
+            )
+            res = Scanner(ScanConfig(target=td, level=3)).scan()
+            req_statuses = {r.requirement.id: r.status for r in res.results}
+            self.assertEqual(req_statuses["9.3.1"], Status.FAIL)
+            self.assertEqual(req_statuses["9.2.1"], Status.PASS)
+            self.assertEqual(req_statuses["9.2.3"], Status.PASS)
+            self.assertEqual(req_statuses["3.2.3"], Status.PASS)
+            self.assertEqual(req_statuses["7.1.2"], Status.PASS)
+
+    def test_custom_finding_never_marked_na_even_for_gated_chapter(self):
+        custom_yaml = """
+rules:
+  - id: CUSTOM-MCP-TEST
+    kind: violation
+    reqs: ["10.1.1"]
+    title: "Custom MCP finding on non-MCP repo"
+    severity: high
+    langs: [python]
+    pattern: 'CUSTOM_TRIGGER'
+"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            td = Path(tmpdir)
+            rule_file = td / "r.yaml"
+            rule_file.write_text(custom_yaml, encoding="utf-8")
+            (td / "app.py").write_text("import openai\nX = 'CUSTOM_TRIGGER'\n", encoding="utf-8")
+            res = Scanner(ScanConfig(target=td, level=3, custom_rules=[str(rule_file)])).scan()
+            req_statuses = {r.requirement.id: r.status for r in res.results}
+            self.assertEqual(req_statuses["10.1.1"], Status.FAIL)
 
 
 if __name__ == "__main__":

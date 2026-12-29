@@ -39,7 +39,7 @@ rules:
     kind: evidence
     requirements: ['3.2.3']
     confidence: low
-    pattern: '\b(?:gpt-[\w.]+|claude-[\w.-]+|gemini-[\w.-]+|mistral-[\w.-]+)-(?:\d{4}-\d{2}-\d{2}|\d{8}|\d{3})\b'
+    pattern: '\b(?:gpt-[\w.-]+|o[134](?:-[\w.]+)?|claude-[\w.-]+|gemini-[\w.-]+|mistral-[\w.-]+)-(?:\d{4}-\d{2}-\d{2}|\d{8}|\d{3,4}(?:-[a-z]+)?)\b'
 
   - id: AIS-EV-REGISTRY
     title: 'Model registry / versioned artifact store'

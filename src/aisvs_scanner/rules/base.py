@@ -75,8 +75,17 @@ class Rule:
     def applies_to(self, f: FileCtx, features: Iterable[str]) -> bool:
         if f.lang not in self.langs:
             return False
-        if self.requires and not set(self.requires) & set(features):
-            return False
+        feat_set = set(features)
+        if self.requires:
+            if feat_set:
+                if not (set(self.requires) & feat_set):
+                    return False
+            elif self.kind != "evidence":
+                # When no AI components are detected at all, the engine evaluates
+                # baseline requirements as applicable rather than N/A; keep
+                # feature-gated violation rules quiet to avoid noise, while still
+                # allowing evidence rules to detect standalone defense controls.
+                return False
         if self.path_globs:
             rel = f.rel.replace("\\", "/")
             if not any(fnmatch.fnmatch(rel, g) or fnmatch.fnmatch(f.name, g) or fnmatch.fnmatch(rel, "*/" + g) for g in self.path_globs):

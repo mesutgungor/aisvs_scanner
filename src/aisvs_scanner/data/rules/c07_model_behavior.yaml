@@ -1,5 +1,5 @@
 # OWASP AISVS Chapter C7: Model Behavior & Output Safety
-# Declarative verification & evidence rules (14 rules)
+# Declarative verification & evidence rules (15 rules)
 
 rules:
   - id: AIS-OUTPUT-001
@@ -66,6 +66,13 @@ rules:
     requirements: ['7.2.2']
     confidence: low
     pattern: 'confidence\w*\s*(?:<|<=|>|>=)\s*[\w.]+|(?:min_confidence|CONFIDENCE_THRESHOLD|confidence_threshold)\b|fallback[_ ]message|low_confidence|I (?:don''t|do not) know'
+
+  - id: AIS-EV-OUT-LENGTH
+    title: 'Model output length / token bound configured'
+    kind: evidence
+    requirements: ['7.1.2']
+    langs: [code, config_only]
+    pattern: '\b(?:max_tokens|max_completion_tokens|max_output_tokens|maxTokens|maxOutputTokens|max_new_tokens|num_predict|max_tokens_to_sample)\s*[=:]\s*(?!None\b|null\b)\S'
 
   - id: AIS-EV-OUT-SANITIZE
     title: 'Output sanitization / outbound-request & link control'

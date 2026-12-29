@@ -43,7 +43,7 @@ MANUAL_REQUIREMENTS: Set[str] = {
 REQUIREMENT_FEATURE_GATES: Dict[str, Tuple[str, ...]] = {
     "C10": ("mcp_server", "mcp_client"),
     "C8": ("rag", "agent"),
-    "C9": ("agent", "mcp_server", "mcp_client"),
+    "C9": ("agent", "agent_action", "mcp_server", "mcp_client"),
     "1.1": ("training",),
     "1.2": ("training",),
     "1.3": ("training",),
@@ -57,6 +57,14 @@ REQUIREMENT_FEATURE_GATES: Dict[str, Tuple[str, ...]] = {
     "12.1.4": ("rag",),
     "12.5.1": ("training",),
     "12.5.2": ("training",),
+}
+
+# Taint/behavioral findings that prove model-driven host/tool action execution
+_AGENT_ACTION_RULES: Set[str] = {
+    "AIS-TAINT-LLM-EXEC",
+    "AIS-TAINT-LLM-SQL",
+    "AIS-TAINT-LLM-FILE",
+    "AIS-LOOP-001",
 }
 
 
@@ -114,18 +122,56 @@ class Scanner:
         # Step 2: Detect AI profile / component usage
         features = detect_features(all_files)
 
-        # Step 3: Run rule engine, AST taint analyzer, MCP config analyzer, and artifact analyzer
+        # Step 3: Run specialized analyzers first so behavioral signals (e.g.
+        # model-output-to-shell flows) enrich component applicability before
+        # declarative rules run.
         raw_findings: List[Finding] = []
         raw_evidence: List[Evidence] = []
         suppressed_count = 0
+        suppressions_by_file: Dict[Path, Dict[int, Set[str]]] = {}
+
+        for f in all_files:
+            file_suppressions = self._get_file_suppressions(f)
+            suppressions_by_file[f.path] = file_suppressions
+
+            # 3a. Specialized AST Taint Analyzer (Python)
+            if f.lang in {"python", "notebook"}:
+                taint_findings = taint_analyzer.analyze(f)
+                for fnd in taint_findings:
+                    if self._is_suppressed(fnd.rule_id, fnd.location.line, file_suppressions):
+                        suppressed_count += 1
+                        continue
+                    raw_findings.append(fnd)
+                    if (
+                        fnd.rule_id in _AGENT_ACTION_RULES
+                        or fnd.rule_id.startswith("AIS-TAINT-TOOL-")
+                    ):
+                        samples = features.setdefault("agent_action", [])
+                        if len(samples) < 3:
+                            samples.append(f"{fnd.location.file}:{fnd.location.line}")
+
+            # 3b. MCP Config Analyzer (JSON)
+            if f.lang == "json":
+                mcp_fnds, mcp_evs = mcp_analyzer.analyze(f)
+                for fnd in mcp_fnds:
+                    if self._is_suppressed(fnd.rule_id, fnd.location.line, file_suppressions):
+                        suppressed_count += 1
+                        continue
+                    raw_findings.append(fnd)
+                raw_evidence.extend(mcp_evs)
+
+            # 3c. Artifact Binary Analyzer (Weights / Serialized Models)
+            if f.lang == "artifact":
+                art_fnds, art_evs = artifact_analyzer.analyze(f)
+                for fnd in art_fnds:
+                    raw_findings.append(fnd)
+                raw_evidence.extend(art_evs)
 
         feature_set = set(features.keys())
 
+        # 3d. Declarative pattern & call rules (YAML rule packs + custom rules)
         for f in all_files:
-            # Check for file-level or line-level suppressions
-            file_suppressions = self._get_file_suppressions(f)
-
-            # 3a. Declarative pattern & call rules
+            file_suppressions = suppressions_by_file[f.path]
             for r in self.rules:
                 if not r.applies_to(f, feature_set):
                     continue
@@ -138,32 +184,6 @@ class Scanner:
                         raw_findings.append(r.finding(f, line, detail))
                     elif r.kind == "evidence":
                         raw_evidence.append(r.evidence(f, line))
-
-            # 3b. Specialized AST Taint Analyzer (Python)
-            if f.lang in {"python", "notebook"}:
-                taint_findings = taint_analyzer.analyze(f)
-                for fnd in taint_findings:
-                    if self._is_suppressed(fnd.rule_id, fnd.location.line, file_suppressions):
-                        suppressed_count += 1
-                        continue
-                    raw_findings.append(fnd)
-
-            # 3c. MCP Config Analyzer (JSON)
-            if f.lang == "json":
-                mcp_fnds, mcp_evs = mcp_analyzer.analyze(f)
-                for fnd in mcp_fnds:
-                    if self._is_suppressed(fnd.rule_id, fnd.location.line, file_suppressions):
-                        suppressed_count += 1
-                        continue
-                    raw_findings.append(fnd)
-                raw_evidence.extend(mcp_evs)
-
-            # 3d. Artifact Binary Analyzer (Weights / Serialized Models)
-            if f.lang == "artifact":
-                art_fnds, art_evs = artifact_analyzer.analyze(f)
-                for fnd in art_fnds:
-                    raw_findings.append(fnd)
-                raw_evidence.extend(art_evs)
 
         # Step 4: Filter findings by severity and confidence
         filtered_findings: List[Finding] = [
@@ -246,16 +266,8 @@ class Scanner:
             findings_for_req = req_findings.get(req.id, [])
             evidence_for_req = req_evidence.get(req.id, [])
 
-            if not self._is_feature_applicable(req, features):
-                results.append(
-                    RequirementResult(
-                        requirement=req,
-                        status=Status.NA,
-                        note="Feature not detected in codebase (e.g. MCP/RAG/Agents/Training)",
-                    )
-                )
-                continue
-
+            # A requirement cited by an active finding is always applicable and
+            # can never be reported as N/A.
             if findings_for_req:
                 results.append(
                     RequirementResult(
@@ -266,7 +278,19 @@ class Scanner:
                         note=f"{len(findings_for_req)} security weakness(es) identified",
                     )
                 )
-            elif evidence_for_req:
+                continue
+
+            if not self._is_feature_applicable(req, features):
+                results.append(
+                    RequirementResult(
+                        requirement=req,
+                        status=Status.NA,
+                        note="Feature not detected in codebase (e.g. MCP/RAG/Agents/Training)",
+                    )
+                )
+                continue
+
+            if evidence_for_req:
                 results.append(
                     RequirementResult(
                         requirement=req,
