@@ -14,7 +14,7 @@ rules:
     kind: evidence
     requirements: ['12.4.2']
     confidence: low
-    requires: [agent]
+    requires: [agent, agent_action]
     pattern: 'audit[_ ]log\w*[^\n]{0,120}(?:approver|approved_by)|(?:approver|approved_by)[^\n]{0,120}audit|audit_trail'
 
   - id: AIS-EV-BEHAVIOR-ANOMALY
@@ -107,7 +107,7 @@ rules:
     kind: evidence
     requirements: ['12.4.1']
     confidence: low
-    requires: [agent]
+    requires: [agent, agent_action]
     pattern: 'threat[_ ]landscape|proactive[_ ]security|behavior[_ ]pattern[_ ]analysis|pre[_-]?action[_ ]check|security[_ ]evaluation[^\n]{0,40}trigger'
 
   - id: AIS-EV-RAG-LOG

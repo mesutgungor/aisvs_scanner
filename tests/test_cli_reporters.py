@@ -91,6 +91,8 @@ class TestCLI(unittest.TestCase):
     def test_cli_list_rules(self):
         ret = main(["list-rules"])
         self.assertEqual(ret, 0)
+        ret_v = main(["list-rules", "--kind", "evidence", "--req", "9.2.1", "--verbose"])
+        self.assertEqual(ret_v, 0)
 
     def test_cli_scan(self):
         with tempfile.TemporaryDirectory() as tmpdir:

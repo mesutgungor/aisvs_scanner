@@ -103,14 +103,16 @@ Terminal Output      SARIF 2.1.0     HTML Report         Markdown      GRC CSV
 
 ### 1. Python AST Taint Tracking Engine (`analyzers/taint.py`)
 Traces untrusted AI outputs and tool parameters through the Abstract Syntax Tree into critical sinks without relying on heuristic string matching:
-- **Taint Sources**: Return values of LLM completion methods (`client.chat.completions.create`, `messages.create`, `generate_content`, `litellm`, etc.) and arguments passed into functions decorated as tools (`@tool`, `@function_tool`, `@mcp.tool`).
+- **Taint Sources**: Return values of LLM completion methods (`client.chat.completions.create`, `messages.create`, `generate_content`, `litellm`, etc.), intra-file helper functions/methods that return LLM output (e.g. `call_model()` wrappers), and arguments passed into functions decorated as tools (`@tool`, `@function_tool`, `@mcp.tool`).
 - **Execution Sinks**: 
   - Host Command & Code Execution (`eval`, `exec`, `os.system`, `subprocess.run`, `pty.spawn`, `asyncio.create_subprocess_shell`).
   - SQL Execution (`cursor.execute`, `pd.read_sql`).
   - File System Write/Delete Operations (`Path.write_text`, `os.remove`, `shutil.rmtree`).
   - Arbitrary Outbound Network Requests (`requests.get`, `httpx.post`, `aiohttp`).
   - Unsanitized HTML Rendering (XSS/SSRF via `render_template_string`, `Markup`).
+  - Intra-file sink-wrapper helpers that pass a parameter directly into any of the sinks above.
 - **Unbounded Agent Loop Detection**: Detects `while True` agent reasoning loops lacking loop budgets, recursion depth limits, or break conditions.
+- **Analysis Boundary & Limitations**: Taint tracking is **intra-file** (it summarizes local helper functions, methods, and sink wrappers across multiple hops within the same Python module via fixed-point AST passes, but does **not** perform cross-file / cross-module call-graph resolution). A clean taint scan therefore does not prove the absence of flows split across separate imported modules.
 
 ### 2. MCP Security & Governance Engine (`analyzers/mcp_config.py`)
 Inspects MCP server manifests, `mcp.json`, `claude_desktop_config.json`, `.cursor/mcp.json`, and client configurations:
@@ -155,11 +157,13 @@ All 175+ built-in rules covering prompt injection, token length enforcement, sys
 
 For every requirement evaluated, the engine produces one of five verdicts:
 
-- **`PASS`**: Positive defense control or implementation indicator was statically verified (e.g. schema validator, token length bound, sandbox runner, signature verification).
-- **`FAIL`**: Actionable security weakness or policy violation detected in code, prompt, configuration, or model artifact.
-- **`GAP`**: Statically verifiable requirement that is applicable to the target but has no detected defense indicator.
+- **`PASS`**: Positive defense control or implementation indicator was statically verified (e.g. schema validator, token length bound, dated model version pin, human approval gate, reversibility classification, sandbox runner, signature verification).
+- **`FAIL`**: Actionable security weakness or policy violation detected in code, prompt, configuration, or model artifact. Any requirement cited by an active finding is always `FAIL` and can never be reported as `N/A`.
+- **`GAP`**: Statically verifiable requirement that is applicable to the target but has no detected defense indicator. Note that `GAP` means *no recognized static indicator matched* — either the control is absent, or a custom implementation uses naming/patterns not in the built-in rule set.
 - **`MANUAL`**: The requirement requires human, operational, legal, or physical review (e.g. legal data agreements, out-of-band reviews).
-- **`N/A`**: The relevant AI component (e.g. MCP, RAG, Agent, Training, Edge) was not detected in the target project, eliminating irrelevant noise.
+- **`N/A`**: The relevant AI component (e.g. MCP, RAG, Agent, Training, Edge) was not detected in the target project and no finding cited the requirement, eliminating irrelevant noise.
+
+> 💡 **Inspecting what earns a `PASS`**: Run `aisvs-scan list-rules --kind evidence --verbose` (optionally filtered by `--req 9.2.1`) to view the exact static indicators and feature gates for any requirement, or supply custom `kind: evidence` YAML rules via `-r custom_rules.yaml` to recognize internal/homegrown guardrails.
 
 ---
 
@@ -222,8 +226,13 @@ aisvs-scan list-requirements -c C10
 aisvs-scan list-requirements -c C2 -l 1
 ```
 
-### `aisvs-scan list-rules`
-List all 175+ built-in detection rules and defense indicators, showing their mapped AISVS controls and severities.
+### `aisvs-scan list-rules [OPTIONS]`
+List all 175+ built-in detection rules and defense indicators, showing their mapped AISVS controls, severities, and optionally their matching patterns and feature gates:
+
+```bash
+# Inspect all evidence indicators that earn a PASS for requirement 9.2.1
+aisvs-scan list-rules --kind evidence --req 9.2.1 --verbose
+```
 
 ### `aisvs-scan sync`
 Fetch the latest AISVS requirements and descriptions directly from the official [OWASP/AISVS](https://github.com/OWASP/AISVS) repository:

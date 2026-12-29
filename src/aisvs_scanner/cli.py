@@ -56,6 +56,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     # 3. list-rules command
     p_rules = subparsers.add_parser("list-rules", help="List all built-in and custom YAML security detection rules")
     p_rules.add_argument("--kind", choices=["violation", "evidence", "all"], default="all")
+    p_rules.add_argument("--req", help="Filter rules that map to a specific AISVS requirement ID (e.g. 9.2.1)")
+    p_rules.add_argument("-v", "--verbose", action="store_true", help="Show rule detection patterns and component feature gates")
     p_rules.add_argument("-r", "--rules-path", action="append", default=[], help="Additional YAML rule file or directory (can be repeated)")
     p_rules.add_argument("--no-builtin-rules", action="store_true", help="Only list rules from --rules-path")
 
@@ -180,6 +182,9 @@ def cmd_list_rules(args) -> int:
     )
     if args.kind != "all":
         rules = [r for r in rules if r.kind == args.kind]
+    if getattr(args, "req", None):
+        req_id = args.req.strip()
+        rules = [r for r in rules if req_id in r.reqs]
 
     print(f"\nAISVS Scanner Detection Rules ({len(rules)} items):\n")
     print(f"{'Rule ID':<20} {'Kind':<10} {'Severity':<10} {'AISVS Reqs':<20} {'Title'}")
@@ -190,6 +195,10 @@ def cmd_list_rules(args) -> int:
             reqs_str += "..."
         sev = r.severity.value if r.kind == "violation" else "-"
         print(f"{r.id:<20} {r.kind:<10} {sev:<10} {reqs_str:<20} {r.title}")
+        if getattr(args, "verbose", False):
+            req_feats = ", ".join(r.requires) if r.requires else "any"
+            matcher = r.pattern or f"callee: {r.callee}"
+            print(f"    requires: [{req_feats}] | match: {matcher}")
     print()
     return 0
 
